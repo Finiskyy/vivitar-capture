@@ -14,6 +14,8 @@ struct Settings {
   bool muted = false;
 
   int fit = 0;  // Fit enum
+  int cropMode = 0;  // black borders: 0 show, 1 remove automatically, 2 manual crop
+  int cropL = 0, cropT = 0, cropR = 0, cropB = 0;  // manual crop, source pixels
   bool sidebar = true;
 
   bool enh = false;

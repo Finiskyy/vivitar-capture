@@ -1,6 +1,7 @@
 // Vivitar Capture — native Windows capture app (Media Foundation + Direct3D 11 + Dear ImGui).
 #include "amd_fx.h"
 #include "audio_out.h"
+#include "autocrop.h"
 #include "capture.h"
 #include "common.h"
 #include "fsr.h"
@@ -223,7 +224,13 @@ class App {
   // params
   ColorParams Color() const;
   EnhanceParams Enh() const;
-  void OutSize(UINT& w, UINT& h) const;
+  // Recording/screenshot size: the visible (cropped) picture, upscaled to 1440p when enhancing to 1440p.
+  void OutSize(const CropRect& c, bool enh, UINT& w, UINT& h) const;
+  // Black border removal: the crop in effect now, in source pixels (even width/height) and as a CropRect.
+  CropPx CurCropPx() const;
+  CropRect ToRect(const CropPx& c) const;
+  CropRect CurCrop() const { return ToRect(CurCropPx()); }
+  void SetCropMode(int m);
   void ApplyPreset(int p);
   void Dirty() {
     settingsDirty = true;
@@ -318,6 +325,11 @@ class App {
   float splitFrac = 0.5f;
   bool compare = false;
   std::vector<VideoFrame> frames;
+  AutoCrop autoCrop;
+  double nextCropDetect = 0;
+  int lastCropMode = 1;      // what B turns back on
+  CropRect recCrop;          // crop for the current recording (fixed when it starts)
+  UINT recW = 0, recH = 0;   // its frame size
   int frameCount = 0;
   double fpsT = 0, measuredFps = 0;
 
@@ -346,6 +358,7 @@ static double NowSec() { return double(Now100ns()) / 1e7; }
 
 void App::Init() {
   S.Load();
+  if (S.cropMode) lastCropMode = S.cropMode;
   std::string err;
   if (!R.Init(g_dev.Get(), g_ctx.Get(), err)) ToastMsg(err, cRec, 10);
   UpdateMonitorVolume();
@@ -482,10 +495,57 @@ EnhanceParams App::Enh() const {
   return e;
 }
 
-void App::OutSize(UINT& w, UINT& h) const {
-  w = R.srcW;
-  h = R.srcH;
-  if (S.outRes == 1 && h && h < 1440) {
+CropPx App::CurCropPx() const {
+  CropPx c;
+  int W = (int)R.srcW, H = (int)R.srcH;
+  if (!W || !H) return c;
+  if (S.cropMode == 1 && autoCrop.Valid() && autoCrop.W() == W && autoCrop.H() == H) c = autoCrop.Crop();
+  else if (S.cropMode == 2) c = {S.cropL, S.cropT, S.cropR, S.cropB};
+  // Keep at least 20% of the picture each way.
+  c.l = std::clamp(c.l, 0, W * 4 / 10);
+  c.r = std::clamp(c.r, 0, W * 4 / 10);
+  c.t = std::clamp(c.t, 0, H * 4 / 10);
+  c.b = std::clamp(c.b, 0, H * 4 / 10);
+  if (!c.Any()) return c;
+  // Even size, so recordings and screenshots map 1:1 onto source pixels (encoders need even sizes).
+  if ((W - c.l - c.r) & 1) {
+    if (c.r > 0 || c.l == 0) c.r++;
+    else c.l++;
+  }
+  if ((H - c.t - c.b) & 1) {
+    if (c.b > 0 || c.t == 0) c.b++;
+    else c.t++;
+  }
+  return c;
+}
+
+CropRect App::ToRect(const CropPx& c) const {
+  CropRect r;
+  if (!R.srcW || !R.srcH) return r;
+  r.l = float(c.l) / R.srcW;
+  r.r = float(c.r) / R.srcW;
+  r.t = float(c.t) / R.srcH;
+  r.b = float(c.b) / R.srcH;
+  return r;
+}
+
+void App::SetCropMode(int m) {
+  if (m == 2 && S.cropMode != 2 && !(S.cropL || S.cropT || S.cropR || S.cropB) && autoCrop.Valid()) {
+    // Start manual adjustment from what auto-detection found.
+    CropPx c = autoCrop.Crop();
+    S.cropL = c.l, S.cropT = c.t, S.cropR = c.r, S.cropB = c.b;
+  }
+  if (m == 1 && S.cropMode != 1) autoCrop.Reset();
+  if (m != 0) lastCropMode = m;
+  S.cropMode = m;
+  Dirty();
+}
+
+void App::OutSize(const CropRect& c, bool enh, UINT& w, UINT& h) const {
+  // Visible (cropped) size, rounded down to even.
+  w = std::max(2u, UINT(std::lround(R.srcW * c.W())) & ~1u);
+  h = std::max(2u, UINT(std::lround(R.srcH * c.H())) & ~1u);
+  if (enh && S.outRes == 1 && h && h < 1440) {
     w = UINT(std::lround(double(w) * 1440.0 / h / 2.0) * 2);
     h = 1440;
   }
@@ -592,6 +652,11 @@ void App::Tick() {
       PostProcess();
       converted = true;
     }
+    if (S.cropMode == 1 && now >= nextCropDetect) {
+      nextCropDetect = now + 0.25;
+      const VideoFrame& f = frames.back();
+      if (f.w && f.h && f.data.size() >= size_t(f.w) * f.h) autoCrop.Feed(f.data.data(), (int)f.w, (int)f.h, (int)f.w);
+    }
     cap->Recycle(frames);
   }
   if (R.HasFrame() && !converted) R.Convert(color, enh.denoise);
@@ -655,6 +720,7 @@ void App::RenderPreview() {
     serial = f.serial;
     mvs = 0.5f;  // consecutive generated frames are half a real frame apart
   }
+  R.crop = CurCrop();
   DrawUp(preview, S.fit, Enh(), Color(), split, std::max(1.f, s), ov, 0, true, serial, mvs);
 }
 
@@ -666,7 +732,8 @@ void App::DrawUp(RenderTarget& t, int fit, const EnhanceParams& e, const ColorPa
     SrcOverride base = ov ? *ov : R.Rgb();
     float x, y, w, h;
     R.FitRect(t.w, t.h, fit, x, y, w, h);
-    UINT ow = (UINT)w, oh = (UINT)h;
+    // FSR upscales the whole frame; size it so the cropped part comes out at the on-screen size.
+    UINT ow = (UINT)std::lround(w / R.crop.W()), oh = (UINT)std::lround(h / R.crop.H());
     if (base.tex && !fsr.Failed(major) && ow >= base.w && oh >= base.h && ow <= base.w * 3 && oh <= base.h * 3) {
       FsrLast& L = fsrLast[slot];
       if (L.serial != serial || L.w != ow || L.h != oh || !L.srv) {
@@ -693,6 +760,8 @@ void App::DrawUp(RenderTarget& t, int fit, const EnhanceParams& e, const ColorPa
     SrcOverride base = ov ? *ov : R.Rgb();
     float x, y, w, h;
     R.FitRect(t.w, t.h, fit, x, y, w, h);
+    w = std::round(w / R.crop.W());  // whole-frame size whose cropped part fills the picture area
+    h = std::round(h / R.crop.H());
     // Only worth it when actually upscaling; AMD VideoSR takes the sharpen slider as its own sharpness.
     if (base.tex && w > base.w * 1.02f && w <= 7680 && h <= 4320) {
       ID3D11Texture2D* up = fx.Scale(slot, base.tex, base.w, base.h, (UINT)w, (UINT)h, S.upscaler == 2 ? 4 : 2,
@@ -759,9 +828,8 @@ void App::ProcessFG(int64_t t, bool rec) {
 }
 
 void App::RecordFrame(const SrcOverride* ov, int64_t t, uint64_t serial, float mvScale) {
-  UINT rw = R.srcW, rh = R.srcH;
-  if (recEnh) OutSize(rw, rh);
-  R.Ensure(recRT, rw, rh, DXGI_FORMAT_R8G8B8A8_UNORM);
+  R.Ensure(recRT, recW, recH, DXGI_FORMAT_R8G8B8A8_UNORM);
+  R.crop = recCrop;
   DrawUp(recRT, FitContain, recEnh ? Enh() : EnhanceParams{}, Color(), -1.f, 1.f, ov, 1, recEnh, serial, mvScale);
   if (recAmf) {
     if (!fx.EncSubmit(recRT.tex.Get(), t, recFrameDur)) Log("AMF encode submit failed");
@@ -791,13 +859,17 @@ void App::StartRecording() {
   SHCreateDirectoryExW(nullptr, S.saveDir.c_str(), nullptr);
   recEnh = S.enh && S.enhRecord;
   bool fg = FgActive();
-  recGpu = recEnh || fg;
+  recCrop = CurCrop();
+  recGpu = recEnh || fg || recCrop.Any();  // cropping happens on the GPU
   RecordConfig cfg;
-  if (recEnh) OutSize(cfg.w, cfg.h);
-  else {
+  if (recEnh || recCrop.Any()) {
+    OutSize(recCrop, recEnh, cfg.w, cfg.h);
+  } else {
     cfg.w = cap->outW;
     cfg.h = cap->outH;
   }
+  recW = cfg.w;
+  recH = cfg.h;
   cfg.fpsN = cap->cur.fpsN ? cap->cur.fpsN : 60;
   cfg.fpsD = cap->cur.fpsD ? cap->cur.fpsD : 1;
   if (fg) {
@@ -892,9 +964,11 @@ void App::StopRecording() {
 void App::Screenshot() {
   if (!R.HasFrame()) return;
   bool e = S.enh && S.enhRecord;
+  CropRect crop = CurCrop();
   UINT w = R.srcW, h = R.srcH;
-  if (e) OutSize(w, h);
+  if (e || crop.Any()) OutSize(crop, e, w, h);
   R.Ensure(shotRT, w, h, DXGI_FORMAT_R8G8B8A8_UNORM);
+  R.crop = crop;
   DrawUp(shotRT, FitContain, e ? Enh() : EnhanceParams{}, Color(), -1.f, 1.f, nullptr, 1, e, procSerial, 1.f);
   std::vector<uint8_t> px;
   if (!R.ReadRGBA(shotRT, px)) {
@@ -1123,6 +1197,12 @@ void App::UI() {
       ToastMsg(S.enh ? "Enhancement on" : "Enhancement off");
     }
     if (ImGui::IsKeyPressed(ImGuiKey_C, false) && S.enh) compare = !compare;
+    if (ImGui::IsKeyPressed(ImGuiKey_B, false)) {
+      SetCropMode(S.cropMode ? 0 : lastCropMode);
+      ToastMsg(S.cropMode == 0 ? "Black border removal off"
+               : S.cropMode == 1 ? "Removing black borders (auto)"
+                                 : "Removing black borders (manual)");
+    }
     if (ImGui::IsKeyPressed(ImGuiKey_G, false) && !recording && fx.Ready()) {
       S.frameGen = !S.frameGen;
       fgFailed = false;
@@ -1242,8 +1322,8 @@ void App::Stage() {
   };
   if (live && !fullscreen) {
     char b2[64];
-    snprintf(b2, sizeof(b2), "%up%.0f  %ux%u%s%s", R.srcH, FgActive() ? fgFps : measuredFps, R.srcW, R.srcH,
-             S.enh ? "  ENHANCED" : "", FgActive() ? "  FRAME GEN" : "");
+    snprintf(b2, sizeof(b2), "%up%.0f  %ux%u%s%s%s", R.srcH, FgActive() ? fgFps : measuredFps, R.srcW, R.srcH,
+             CurCropPx().Any() ? "  CROPPED" : "", S.enh ? "  ENHANCED" : "", FgActive() ? "  FRAME GEN" : "");
     badge(ImVec2(b.x - 12 * s, a.y + 12 * s), b2, S.enh ? cAccent2 : 0xcfd3d8, true);
   }
   if (recording) {
@@ -1444,6 +1524,41 @@ void App::Sidebar() {
   if (Seg("fit", &S.fit, {"Fit", "Fill", "Stretch", "1:1"})) Dirty();
   Divider(s);
 
+  // ---- Black border removal (crop). Applies to the preview, fullscreen, recordings and screenshots.
+  Section("BLACK BORDER REMOVAL");
+  {
+    int m = S.cropMode;
+    if (Seg("crop", &m, {"Off", "Auto", "Manual"})) SetCropMode(m);
+    CropPx c = CurCropPx();
+    if (S.cropMode == 1) {
+      if (!R.HasFrame()) Muted("Waiting for a picture.");
+      else if (!autoCrop.Valid()) Muted("Looking for black borders (needs a bright-ish screen)...");
+      else if (!c.Any()) Muted("No black borders found.");
+      else {
+        char t[160];
+        snprintf(t, sizeof(t), "Showing %dx%d of %ux%u (removed %d left, %d right, %d top, %d bottom).",
+                 int(R.srcW) - c.l - c.r, int(R.srcH) - c.t - c.b, R.srcW, R.srcH, c.l, c.r, c.t, c.b);
+        Muted(t);
+      }
+      if (ImGui::Button("Detect again", ImVec2(-1, 0))) autoCrop.Reset();
+      Muted("Finds the edges of the game picture. The crop only ever widens, so dark scenes can't cut into the "
+            "game. Changed console or video mode? Press Detect again.");
+    } else if (S.cropMode == 2) {
+      int mw = std::max(1, int(R.srcW) * 4 / 10), mh = std::max(1, int(R.srcH) * 4 / 10);
+      bool ch = false;
+      ch |= LabeledSlider("##cl", "Left", &S.cropL, 0, mw, "%d px");
+      ch |= LabeledSlider("##cr", "Right", &S.cropR, 0, mw, "%d px");
+      ch |= LabeledSlider("##ct", "Top", &S.cropT, 0, mh, "%d px");
+      ch |= LabeledSlider("##cb", "Bottom", &S.cropB, 0, mh, "%d px");
+      if (ch) Dirty();
+      if (ImGui::Button("Reset crop", ImVec2(-1, 0))) S.cropL = S.cropT = S.cropR = S.cropB = 0, Dirty();
+    }
+    if (S.cropMode && c.Any())
+      Muted("Also used in fullscreen, recordings and screenshots (B toggles). A 4:3 game on a widescreen display "
+            "still gets side bars in Fit; choose Fill or Stretch above to fill the screen.");
+  }
+  Divider(s);
+
   // ---- Enhancement
   Section("PICTURE ENHANCEMENT");
   ImGui::BeginDisabled(lockRec);
@@ -1620,7 +1735,8 @@ void App::Sidebar() {
   Section("SHORTCUTS");
   const char* keys[][2] = {{"Start / stop recording", "R"}, {"Screenshot", "S"},        {"Fullscreen preview", "F"},
                            {"Mute monitor", "M"},           {"Enhance on / off", "E"}, {"Compare before / after", "C"},
-                           {"Frame generation on / off", "G"}};
+                           {"Frame generation on / off", "G"},
+                           {"Remove black borders", "B"}};
   for (auto& k : keys) row(k[0], k[1]);
   ImGui::Dummy(ImVec2(0, 10 * s));
 }
