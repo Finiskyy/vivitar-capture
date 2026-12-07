@@ -22,6 +22,12 @@ void Settings::Load() {
   volume = GetI(L"volume", 80);
   muted = GetI(L"muted", 0) != 0;
   fit = GetI(L"fit", 0);
+  cropMode = GetI(L"cropMode", 0);
+  cropL = GetI(L"cropL", 0);
+  cropT = GetI(L"cropT", 0);
+  cropR = GetI(L"cropR", 0);
+  cropB = GetI(L"cropB", 0);
+  if (cropMode < 0 || cropMode > 2) cropMode = 0;
   sidebar = GetI(L"sidebar", 1) != 0;
   enh = GetI(L"enh", 0) != 0;
   preset = GetI(L"preset", 2);
@@ -59,6 +65,11 @@ void Settings::Save() const {
   i(L"volume", volume);
   i(L"muted", muted);
   i(L"fit", fit);
+  i(L"cropMode", cropMode);
+  i(L"cropL", cropL);
+  i(L"cropT", cropT);
+  i(L"cropR", cropR);
+  i(L"cropB", cropB);
   i(L"sidebar", sidebar);
   i(L"enh", enh);
   i(L"preset", preset);

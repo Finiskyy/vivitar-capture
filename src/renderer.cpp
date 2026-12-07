@@ -15,7 +15,7 @@ Texture2D<float>  TA   : register(t5);   // pyramid level, current frame
 Texture2D<float>  TB   : register(t6);   // pyramid level, previous frame
 Texture2D<float2> TMVc : register(t7);   // coarser level motion vectors
 SamplerState SL : register(s0);
-cbuffer CB : register(b0) { float4 A; float4 B; float4 C; float4 D; float4 E; };
+cbuffer CB : register(b0) { float4 A; float4 B; float4 C; float4 D; float4 E; float4 F; };
 
 struct V { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
 V VSMain(uint id : SV_VertexID) {
@@ -58,6 +58,7 @@ float4 PSConvert(V i) : SV_Target {
 
 // ---- Pass 2: upscale + contrast-adaptive sharpening + colour + before/after split.
 // A = viewport (x,y,w,h)  B = srcW,srcH,mode,sharp  C = bri,con,sat,split  D = lineW,yOff,yScale,cScale  E = m709
+// F = crop: source uv offset (xy) and size (zw)
 float lz(float x) { x = abs(x); if (x < 1e-4) return 1; if (x >= 2) return 0; float p = 3.14159265 * x; return 2 * sin(p) * sin(p * 0.5) / (p * p); }
 float3 lanczos(float2 uv, float2 sz) {
   float2 pos = uv * sz - 0.5; float2 f = frac(pos); int2 b = int2(floor(pos)); int2 mx = int2(sz) - 1;
@@ -83,7 +84,7 @@ float3 catrom(float2 uv, float2 sz) {
        + TRGB.SampleLevel(SL, float2(c.x, c.y), 0).rgb * w3.x * w3.y;
 }
 float4 PSMain(V i) : SV_Target {
-  float2 uv = i.uv;
+  float2 uv = F.xy + i.uv * F.zw;
   float4 o;
   [branch] if (C.w >= 0 && i.pos.x < C.w) {
     float y = TY.SampleLevel(SL, uv, 0); float2 ch = TUV.SampleLevel(SL, uv, 0);
@@ -214,7 +215,7 @@ float2 PSToUV(V i) : SV_Target {
 )HLSL";
 
 struct CBData {
-  float A[4], B[4], C[4], D[4], E[4];
+  float A[4], B[4], C[4], D[4], E[4], F[4];
 };
 
 static HRESULT Compile(const char* entry, const char* target, ComPtr<ID3DBlob>& out, std::string& err) {
@@ -377,7 +378,7 @@ void Renderer::Convert(const ColorParams& c, float denoise) {
 }
 
 void Renderer::FitRect(UINT tw, UINT th, int fit, float& x, float& y, float& w, float& h) const {
-  float cw = float(tw), ch = float(th), vw = float(std::max<UINT>(1, srcW)), vh = float(std::max<UINT>(1, srcH));
+  float cw = float(tw), ch = float(th), vw = std::max(1.f, std::round(CropW())), vh = std::max(1.f, std::round(CropH()));
   x = 0, y = 0, w = cw, h = ch;
   if (fit == FitStretch) return;
   if (fit == FitNative) {
@@ -466,6 +467,10 @@ void Renderer::Draw(RenderTarget& t, int fit, const EnhanceParams& e, const Colo
   cb.E[0] = c.bt709 ? 1.f : 0.f;
   bool mvOverlay = showMotion && haveMotion_ && mv_[0].srv;
   cb.E[1] = mvOverlay ? 1.f : 0.f;
+  cb.F[0] = crop.l;
+  cb.F[1] = crop.t;
+  cb.F[2] = crop.W();
+  cb.F[3] = crop.H();
   Pass(t.rtv.Get(), x, y, w, h, psMain_.Get(), &cb, sizeof(cb),
        {srvY_.Get(), srvUV_.Get(), src, mvOverlay ? mv_[0].srv.Get() : nullptr});
 }

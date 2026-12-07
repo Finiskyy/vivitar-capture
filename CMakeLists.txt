@@ -26,6 +26,7 @@ target_compile_definitions(imgui PUBLIC UNICODE _UNICODE)
 
 add_executable(VivitarCapture WIN32
   src/main.cpp
+  src/autocrop.cpp
   src/capture.cpp
   src/audio_out.cpp
   src/recorder.cpp

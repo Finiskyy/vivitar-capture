@@ -26,6 +26,14 @@ struct ColorParams {
   bool bt709 = true;
 };
 
+// Part of the source to show, as fractions of its width/height cut from each side (black border removal).
+struct CropRect {
+  float l = 0, t = 0, r = 0, b = 0;
+  float W() const { return 1.f - l - r; }
+  float H() const { return 1.f - t - b; }
+  bool Any() const { return l > 0 || t > 0 || r > 0 || b > 0; }
+};
+
 enum Fit { FitContain = 0, FitCover = 1, FitStretch = 2, FitNative = 3 };
 
 // An alternative RGB source for Draw(): a frame-generation output or an AMD VideoSR upscale.
@@ -41,6 +49,11 @@ class Renderer {
   void Upload(const VideoFrame& f);
   bool HasFrame() const { return srcW > 0; }
   UINT srcW = 0, srcH = 0;
+  // Applied by Draw() and FitRect(); set it before each Draw.
+  CropRect crop;
+  // Size of the visible (cropped) source in pixels.
+  float CropW() const { return float(srcW) * crop.W(); }
+  float CropH() const { return float(srcH) * crop.H(); }
 
   // YUV -> RGB (+ noise reduction) into the internal source-resolution texture.
   void Convert(const ColorParams& c, float denoise);
